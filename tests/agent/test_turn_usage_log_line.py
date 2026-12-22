@@ -339,3 +339,39 @@ def test_a_finished_agent_leaves_no_attempt_clock_on_its_worker_thread():
     stream_diag.api_timed_open(_Agent(session_id="gone"), lambda: None)
     gc.collect()
     assert len(stream_diag._attempt_owner.by_agent) == 0
+
+
+def _turn_line(fake_llm, caplog, *script):
+    from agent.stream_diag import TURN_TRACE, TurnTrace
+    from run_agent import AIAgent
+    fake_llm.push(*script)
+    agent = AIAgent(base_url=fake_llm.base_url, api_key="sk-fake-test", provider="custom", model="fake-model",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=["todo"])
+    agent.stream_delta_callback = lambda _text: None
+    agent._api_max_retries = 2
+    token = TURN_TRACE.set(TurnTrace(session_id="s"))
+    try:
+        with caplog.at_level(logging.INFO, logger="agent.stream_diag"):
+            agent.run_conversation("hi")
+    finally:
+        TURN_TRACE.reset(token)
+        agent.close()
+    return next(r.getMessage() for r in caplog.records if r.getMessage().startswith("Turn timing:"))
+
+
+def test_a_retried_request_says_how_many_sends_preceded_the_first_output(fake_llm, caplog):
+    """A 429 retry's wait sits between prompt_built and the answering request's http_send: the turn
+    line counts the sends so that gap is not read as prompt or client time; one send adds nothing."""
+    from tests.fakes.fake_llm_provider import Error, Text
+    assert " sends=" not in _turn_line(fake_llm, caplog, Text(text="hello", chunk_chars=64))
+    caplog.clear()
+    line = _turn_line(fake_llm, caplog, Error(status=429, retry_after=0.2), Text(text="hello", chunk_chars=64))
+    assert line.endswith(" sends=2") and " first_output=text " in line, line
+
+
+def test_the_non_streaming_5xx_probe_times_its_output_from_its_own_send(fake_llm, caplog):
+    """A stream killed by a 5xx is re-issued once without streaming: that probe is a second send on its
+    own clock, so the replayed text is not timed from the dead stream's send."""
+    from tests.fakes.fake_llm_provider import Error, Text
+    line = _turn_line(fake_llm, caplog, Error(status=500), Text(text="hello", chunk_chars=64))
+    assert line.endswith(" sends=2") and " first_output=text " in line, line

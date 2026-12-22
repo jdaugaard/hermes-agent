@@ -58,7 +58,7 @@ from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
-from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal
+from agent.stream_diag import api_timed_open, api_timing_mark, api_timing_owned_start, note_first_output, note_refusal
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 from session_rules.turns import _IMAGE_PART_TYPES
@@ -3565,6 +3565,8 @@ class _StreamingCall(StreamingWaitMonitor):
         probe_kwargs = {k: v for k, v in self.api_kwargs.items() if k not in ("stream", "stream_options")}
         stale_timeout = self._stream_stale_timeout
         self._stream_stale_timeout = float("inf")  # no chunks arrive during the probe
+        # The probe is its own request: its replayed output must not be timed from the dead stream's send.
+        api_timing_owned_start(self.agent)
         try:
             probe = interruptible_api_call(self.agent, probe_kwargs)
         except (KeyboardInterrupt, InterruptedError):
