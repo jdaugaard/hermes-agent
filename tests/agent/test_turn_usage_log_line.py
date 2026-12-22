@@ -375,3 +375,15 @@ def test_the_non_streaming_5xx_probe_times_its_output_from_its_own_send(fake_llm
     from tests.fakes.fake_llm_provider import Error, Text
     line = _turn_line(fake_llm, caplog, Error(status=500), Text(text="hello", chunk_chars=64))
     assert line.endswith(" sends=2") and " first_output=text " in line, line
+
+
+def test_a_tool_only_5xx_probe_reply_is_the_turns_first_output(fake_llm, caplog):
+    """The probe's tool-call-only reply is the first output: the turn line must not wait for (and
+    count) the follow-up request that answers after the tool ran."""
+    from tests.fakes.fake_llm_provider import Error, Text, ToolCall
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        line = _turn_line(fake_llm, caplog, Error(status=500), ToolCall(name="todo", args={}),
+                          Text(text="done", chunk_chars=64))
+    assert line.endswith(" sends=2") and " first_output=tool " in line, line
+    first_call = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("API call #1:"))
+    assert first_call.endswith(" first=tool"), first_call

@@ -3122,7 +3122,7 @@ class _StreamingCall(StreamingWaitMonitor):
         return self._replay_final_response(final_response)
 
     def _replay_final_response(self, final_response):
-        """Replay a completed chat-completions response's reasoning/content as deltas."""
+        """Replay a completed chat-completions response's reasoning/content as deltas; a tool call is first output too."""
         choices = final_response.choices
         message = getattr(choices[0] if isinstance(choices, (list, tuple)) and choices else None, "message", None)
         if message is not None:
@@ -3135,6 +3135,8 @@ class _StreamingCall(StreamingWaitMonitor):
             if isinstance(content, str) and content:
                 self._fire_first_delta()
                 self.agent._fire_stream_delta(content)  # not _emit_text: deltas_were_sent stays False here
+            if getattr(message, "tool_calls", None):  # after any text/reasoning: first stamp wins
+                note_first_output(self.agent, "tool")
         return final_response
 
     @staticmethod
@@ -3565,8 +3567,7 @@ class _StreamingCall(StreamingWaitMonitor):
         probe_kwargs = {k: v for k, v in self.api_kwargs.items() if k not in ("stream", "stream_options")}
         stale_timeout = self._stream_stale_timeout
         self._stream_stale_timeout = float("inf")  # no chunks arrive during the probe
-        # The probe is its own request: its replayed output must not be timed from the dead stream's send.
-        api_timing_owned_start(self.agent)
+        api_timing_owned_start(self.agent)  # its own request: the replay is not timed from the dead stream's send
         try:
             probe = interruptible_api_call(self.agent, probe_kwargs)
         except (KeyboardInterrupt, InterruptedError):
@@ -3588,9 +3589,6 @@ class _StreamingCall(StreamingWaitMonitor):
         self._quiet(self.agent._buffer_status,
                     "⚠  Streaming failed with a provider server error; the non-streaming retry succeeded.")
         try:
-            # The failed attempt already emitted its terminal on_stream_end(finished=False),
-            # so the recovered delivery opens and closes its OWN stream pair — consumers must
-            # never see deltas after that error event.
             replayed = _with_stream_emitters(self.agent, lambda: self._replay_final_response(probe))
         except Exception as replay_err:
             # A response we cannot replay must not escape into _call()'s except block.
