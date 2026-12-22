@@ -514,6 +514,8 @@ def handle_function_call(
             return _emit(tool_error("Malformed connector tool name; expected connectors__<connector>__{tool}."))
 
     original_args = dict(function_args)
+    if receipt := fenced_refusal(ids.session_id, function_name, original_args):
+        return _emit(receipt, status="blocked", error_type="effect_fence", error_message=receipt)
     if not skip_tool_request_middleware:
         function_args, original_args, trace = _apply_request_middleware(function_name, function_args, ids, trace)
 

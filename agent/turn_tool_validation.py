@@ -147,9 +147,12 @@ def repair_turn_tool_ids(agent, assistant_message, messages, *, initial=False) -
     if initial:
         agent._uniquify_tool_call_ids(tool_calls, taken=taken)
     normalize_provider_tool_call_ids(tool_calls)
-    # Normalization can turn a provider id into a digest already used by an
-    # earlier turn. Repair against persisted history again in that namespace.
-    agent._uniquify_tool_call_ids(tool_calls, taken=taken | held_request_ids(agent, tool_calls))
+    # Normalization or uniquification can produce a candidate id that is also held by a
+    # compressed-away receipt; loop until every emitted delegate_task id is unused.
+    agent._uniquify_tool_call_ids(tool_calls, taken=taken)
+    while extra := held_request_ids(agent, tool_calls) - taken:
+        taken |= extra
+        agent._uniquify_tool_call_ids(tool_calls, taken=taken)
     if original and isinstance(data, dict):
         from agent.tool_call_batches import sync_native_tool_ids
         sync_native_tool_ids(data, original, tool_calls)

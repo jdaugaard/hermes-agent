@@ -33,9 +33,11 @@ A claim whose admission started nothing (a tool error before any child) is relea
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -59,24 +61,24 @@ def payload_digest(payload: dict[str, Any]) -> str:
     return _digest(payload)
 
 
-def _owner_of(parent_agent: Any) -> str:
-    """Root of the calling session's compression chain: stable across compression rotation, distinct for forks,
-    subagents and other conversations. Without a store (or an unknown session) the session itself."""
+class _OwnerLookupError(RuntimeError):
+    """Raised when a configured lineage store fails transiently during admission."""
+
+
+def _owner_of(parent_agent: Any, *, strict: bool = False) -> str:
+    """Root of the calling session's compression chain (shared with ``registry.durable_owner_id``);
+    when ``strict=True``, a transient store failure raises ``_OwnerLookupError`` so admission fails closed."""
+    from agent.subagents.registry import durable_owner_id
+
     sid = str(getattr(parent_agent, "session_id", "") or "")
     if not sid:
         return ""
     try:
-        from agent.agent_init_session import agent_interface
-        store = agent_interface(parent_agent)
-        if store is not None:
-            chain = store.lineage.lineage(sid)
-        else:
-            db = getattr(parent_agent, "_session_db", None)
-            chain = db.get_compression_lineage(sid) if db is not None else ()
-    except Exception:
-        logger.debug("compression lineage lookup failed", exc_info=True)
-        chain = ()
-    return str(chain[0]) if chain else sid
+        return durable_owner_id(sid, parent_agent, strict=strict)
+    except Exception as exc:
+        if strict:
+            raise _OwnerLookupError("compression lineage lookup failed") from exc
+        return sid
 
 
 def _record_path(owner: str, request_id: str) -> Path:
@@ -103,22 +105,39 @@ def _write(path: Path, record: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+@contextlib.contextmanager
+def _reclaim_lock(path: Path):
+    """OS-released advisory lock for dispatch receipt claim/reclaim/prune (kernel releases on crash)."""
+    lock = path.parent / ".dispatch.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _reclaim_and_claim(path: Path, expected_record: dict[str, Any], new_record: dict[str, Any]) -> bool:
     """Atomically swap a confirmed-stale claim for ``new_record``. Returns True only for the one
     worker that observed and replaced ``expected_record``; concurrent racers see the new claim."""
-    lock = path.with_suffix(".reclaim.lock")
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    except FileExistsError:
-        return False
-    try:
+    with _reclaim_lock(path):
         if _read(path) != expected_record:
             return False
         _write(path, new_record)
         return True
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def _prune(directory: Path) -> None:
@@ -126,25 +145,39 @@ def _prune(directory: Path) -> None:
     try:
         for p in directory.glob("*.json"):
             if p.stat().st_mtime < cutoff:
-                p.unlink(missing_ok=True)
+                with _reclaim_lock(p):
+                    if p.exists() and p.stat().st_mtime < cutoff:
+                        p.unlink(missing_ok=True)
     except OSError:
         logger.debug("dispatch receipt prune failed", exc_info=True)
 
 
 def _claim(path: Path, record: dict[str, Any]) -> bool:
     """Atomically create the record; False when another admission of this request already holds it."""
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return False
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(record, fh)
-    return True
+    with _reclaim_lock(path):
+        if path.exists():
+            return False
+        _write(path, record)
+        return True
 
 
 def _refusal(why: str) -> str:
     from tools.registry import tool_error
     return tool_error(f"Not dispatched: {why} No new subagent was started.")
+
+
+def _is_whole_call_admission_rejected(result: str) -> bool:
+    try:
+        data = json.loads(result)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("status") == "rejected"
+        and data.get("reason") == "admission_failed"
+        and "delegation_id" not in data
+        and "results" not in data
+    )
 
 
 def _started_nothing(result: str) -> bool:
@@ -185,19 +218,29 @@ def _ledger_unit(delegation_id: str) -> Optional[dict[str, Any]]:
     return get_durable_delegation(delegation_id) or get_durable_delegation(f"{delegation_id}-1")
 
 
+_PROVEN_EXECUTION_STATES = frozenset({
+    "completed", "error", "failed", "failure", "timeout", "interrupted", "stalled",
+})
+
+
 def _crashed_admission(record: dict[str, Any]) -> tuple[str, Optional[dict[str, Any]]]:
     """What became of an admission that never settled: ``started`` (with its ledger row), ``never_started`` or
     ``unknown``. Any read failure is unknown."""
     try:
-        if deleg := record.get("delegation_id"):
-            row = _ledger_unit(deleg)
-            return (STARTED, row) if row else (UNKNOWN, None)  # no row: a foreground run leaves none
-        if record.get("children_may_start"):
-            return UNKNOWN, None
         from agent.subagents.background import _owner_liveness
         alive, pid = _owner_liveness(), record.get("pid")
         if alive is None or not isinstance(pid, int) or pid <= 0 or alive(pid, record.get("pid_started")):
             return UNKNOWN, None  # the owner may still be admitting
+        if deleg := record.get("delegation_id"):
+            row = _ledger_unit(deleg)
+            # Ledger registration happens before runner submission, and startup recovery marks
+            # abandoned running rows as 'unknown'. Require explicit submission evidence or a
+            # positively enumerated post-execution state before replaying as dispatched.
+            if row and (record.get("submitted") or row.get("state") in _PROVEN_EXECUTION_STATES):
+                return STARTED, row
+            return UNKNOWN, None
+        if record.get("children_may_start"):
+            return UNKNOWN, None
         return NEVER_STARTED, None  # its owner died before any child could start
     except Exception:  # health: allow BLE001 -- an unreadable ledger proves nothing: stay refused
         logger.debug("crashed admission lookup failed", exc_info=True)
@@ -259,11 +302,19 @@ class Admission:
             self.record["delegation_id"] = delegation_id
         _write(self.path, self.record)
 
+    def note_submitted(self) -> None:
+        """Record positive evidence that at least one unit was actually submitted to its runner."""
+        if not self.record.get("submitted"):
+            self.record["submitted"] = True
+            _write(self.path, self.record)
+
     def release(self) -> None:
         self.path.unlink(missing_ok=True)
 
     def settle(self, result: str) -> None:
-        if _started_nothing(result) and not self.record.get("children_may_start"):
+        if _is_whole_call_admission_rejected(result) or (
+            _started_nothing(result) and not self.record.get("children_may_start")
+        ):
             self.release()
             return
         self.record.update(state=ADMITTED, receipt=result)
@@ -282,7 +333,10 @@ def admit(parent_agent: Any, request_id: Optional[str], payload: dict[str, Any],
     No request id (an internal caller) means no identity: every call runs."""
     if not request_id:
         return run(None)
-    owner = _owner_of(parent_agent)
+    try:
+        owner = _owner_of(parent_agent, strict=True)
+    except _OwnerLookupError:
+        return _refusal("could not verify conversation lineage to check for duplicate dispatch.")
     path = _record_path(owner, request_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     digest = payload_digest(payload)

@@ -687,6 +687,7 @@ def _dispatch_authorized_once(
     block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
+    raw_args = ref.args
     with approvals_checked() as approved_effects:
         if block_message is None:
             block_error_type = "plugin_block"
@@ -696,7 +697,10 @@ def _dispatch_authorized_once(
     # Frozen now: on_tool_start hooks and guardrails below see the same dict and could edit it in place.
     approved = ApprovalSnapshot.of(ref.name, ref.args, approved_effects)
     block_body = None if block_message is None else {"error": block_message}
-    if block_body is None and (receipt := fenced_refusal(getattr(agent, "session_id", None), ref.name, ref.args)):
+    _sid = getattr(agent, "session_id", None)
+    if block_body is None and (
+        receipt := fenced_refusal(_sid, ref.name, raw_args) or fenced_refusal(_sid, ref.name, ref.args)
+    ):
         block_body, block_error_type = json.loads(receipt), "effect_fence"
     if block_body is None:
         # The user's approvals.tools rule, on the FINAL args (after plugin modify hooks), under the

@@ -60,6 +60,8 @@ class _Batch:
     # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
     # caller is not a turn, so a joined result would never reach the parent).
     detached_only: bool = False
+    # Optional dispatch-receipt admission handle; notified once a unit is positively submitted.
+    admission: Any = None
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -586,6 +588,8 @@ def _submit_units(batch: _Batch, units: list[_Batch], start: int,
         unit = units[k]
         dispatch = hand_off(unit)
         if dispatch.get("status") == "dispatched":
+            if batch.admission is not None:
+                batch.admission.note_submitted()
             dispatched.append((unit, dispatch["delegation_id"]))
             continue
         # This unit and every one after it stay with the parent: reattaching replays a stop that arrived

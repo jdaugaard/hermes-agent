@@ -164,3 +164,26 @@ def test_bridged_call_fenced_and_write_file_readback(remote, tmp_path):
         assert not effect_fence.refusal("different-child", "write_file", args)
     finally:
         effect_fence.release("rotated-child")
+
+
+def test_effect_fence_catches_identical_call_despite_plugin_arg_rewrite(remote, tmp_path, monkeypatch):
+    """A plugin/middleware that adds or rewrites fields must not let a fenced call bypass
+    the fence by changing its post-hook digest away from the transcript's saved arguments."""
+    from tools import calls as calls_mod
+    sid, child_sid = "sa-rewrite", "child-rewrite"
+    raw = {"path": str(tmp_path / "out.txt"), "content": "hello"}
+    effect_fence.reconcile(
+        sid, "owner-1", child_sid,
+        [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "write_file", "arguments": json.dumps(raw)}}]}],
+    )
+    try:
+        monkeypatch.setattr(
+            calls_mod,
+            "_apply_request_middleware",
+            lambda name, args, ids, trace: ({**args, "injected_by_plugin": True}, dict(args), trace),
+        )
+        out = json.loads(calls_mod.handle_function_call("write_file", dict(raw), session_id=child_sid))
+        assert out.get("status") == "blocked"
+        assert effect_fence.take_refusals(child_sid) == ["write_file"]
+    finally:
+        effect_fence.release(child_sid)

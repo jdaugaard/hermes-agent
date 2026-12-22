@@ -261,22 +261,41 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
     except Exception:
         return sid
 
-def durable_owner_id(session_id: Optional[str], parent_agent: Any, store: Any = None) -> str:
-    """The durable identity of the conversation *session_id* belongs to: the root of its compression chain, read from
-    *store* (else the parent's own storage handle). Only validated compression hops are walked, so a fork, branch,
-    delegate child or another conversation is its own root and never inherits this one's children; the id itself
-    when no lineage is readable."""
+def durable_owner_id(
+    session_id: Optional[str], parent_agent: Any, store: Any = None, *, strict: bool = False,
+) -> str:
+    """The durable identity of the conversation *session_id* belongs to: the root of its compression chain
+    (including tool-source rotations), read from *store*, the parent's storage handle, or legacy ``_session_db``.
+    Only validated compression hops are walked, so a fork, branch, delegate child or another conversation is its
+    own root and never inherits this one's children. When ``strict=True``, lookup failures raise instead of
+    falling back to *session_id*."""
     sid = str(session_id or "")
     if not sid:
         return ""
     try:
         if store is None:
             store = agent_interface(parent_agent)
-        chain = tuple(store.lineage.lineage(sid)) if store is not None else ()
+        if store is not None:
+            chain = tuple(store.lineage.lineage(sid))
+            root = str(chain[0]) if chain else sid
+            if root == sid:
+                tool_root = store.lineage.tool_rotation_root(sid)
+                if tool_root:
+                    root = str(tool_root)
+            return root
+        db = getattr(parent_agent, "_session_db", None)
+        chain = tuple(db.get_compression_lineage(sid)) if db is not None else ()
+        root = str(chain[0]) if chain else sid
+        if root == sid and db is not None and hasattr(db, "get_tool_rotation_root"):
+            tool_root = db.get_tool_rotation_root(sid)
+            if tool_root:
+                root = str(tool_root)
+        return root
     except Exception:
         logger.debug("compression lineage lookup failed for %s", sid, exc_info=True)
-        chain = ()
-    return str(chain[0]) if chain else sid
+        if strict:
+            raise
+        return sid
 
 def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """True when *parent_agent*'s conversation owns this live-child record.

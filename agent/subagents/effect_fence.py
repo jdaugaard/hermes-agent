@@ -54,9 +54,12 @@ def carry_fence(previous: str, current: str) -> None:
                 _fences[current] = ops
                 _fences.pop(previous)
                 sid = next(iter(ops.values()))["subagent_id"]
-                record = _load(sid)
-                if record.get("session_id") == previous:
-                    _save(sid, {**record, "session_id": current})
+                try:
+                    record = _load(sid)
+                    if record.get("session_id") == previous:
+                        _save(sid, {**record, "session_id": current})
+                except (OSError, ValueError):
+                    logger.warning("effect fence record hand-off failed for %s", sid, exc_info=True)
 
 
 def operation_digest(tool: str, args: Any) -> str:
@@ -216,6 +219,7 @@ def take_refusals(session_id: Optional[str]) -> list[str]:
 
 
 def release(session_id: str) -> None:
-    """Drop the in-memory fence of a finished run (its durable record stays for the next resume)."""
+    """Drop the in-memory fence and attempt-local refusals of a finished run (its durable record stays)."""
     with _lock:
         _fences.pop(session_id, None)
+        _refused.pop(session_id, None)
