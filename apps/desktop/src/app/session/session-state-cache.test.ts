@@ -285,6 +285,21 @@ describe('SessionStateCache', () => {
       expect(evicted).toEqual(['orphaned'])
     })
 
+    it('keeps an idle snapshot while the authoritative record reports a running turn', () => {
+      // A status poll marks the chat busy in the store; the cached snapshot still
+      // reads idle. Evicting it would publish that stale idle status back.
+      const evicted: string[] = []
+      const cache = cacheWithAuthority(evicted)
+      const snapshot = settled('polled')
+
+      $sessionStates.set({ polled: { ...snapshot, busy: true } })
+      cache.set('polled', snapshot)
+      cache.prune()
+
+      expect(cache.get('polled')).toBe(snapshot)
+      expect(evicted).toEqual([])
+    })
+
     it('evicts an in-flight transcript whose authoritative record was dropped entirely', () => {
       const evicted: string[] = []
       const cache = cacheWithAuthority(evicted)

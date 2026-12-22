@@ -199,10 +199,11 @@ export class SessionStateCache extends Map<string, ClientSessionState> {
     // an authority probe wired, a frozen busy/awaitingResponse on an orphaned
     // snapshot stops blocking eviction (see callback docs). Without one, the
     // legacy behavior holds and the flags always block.
-    if (
-      (state.busy || state.awaitingResponse) &&
-      this.#callbacks.isAuthoritativelyActive?.(runtimeId, state) !== false
-    ) {
+    // The authority wins in the other direction too: a status poll can report
+    // a turn running in a chat whose cached snapshot still reads idle.
+    const authoritativelyActive = this.#callbacks.isAuthoritativelyActive?.(runtimeId, state)
+
+    if (authoritativelyActive || ((state.busy || state.awaitingResponse) && authoritativelyActive !== false)) {
       return false
     }
 
